@@ -1,3 +1,4 @@
+import base64
 import re
 from datetime import datetime
 
@@ -5,6 +6,8 @@ import gspread
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from google.oauth2.service_account import Credentials
 
 # -------------------------------------------------
@@ -48,7 +51,7 @@ if not st.session_state.authenticated:
 # 2. CLEAN PEM PRIVATE KEY & GOOGLE SHEETS CLIENT
 # -------------------------------------------------
 def normalize_pem_key(raw_key: str) -> str:
-    """Fixes escaped \\n, actual newlines, or line wrapping in PEM private keys."""
+    """Cleans base64 body of PEM private key so invalid symbols never break loading."""
     if not raw_key:
         raise ValueError("private_key is empty in Streamlit Secrets.")
 
@@ -60,14 +63,27 @@ def normalize_pem_key(raw_key: str) -> str:
 
     if begin_tag in key and end_tag in key:
         body = key.split(begin_tag, 1)[1].split(end_tag, 1)[0]
-        # Remove all whitespace inside base64 body and wrap cleanly at 64 chars
-        clean_body = re.sub(r"\s+", "", body)
-        wrapped_body = "\n".join(
-            clean_body[i : i + 64] for i in range(0, len(clean_body), 64)
-        )
-        return f"{begin_tag}\n{wrapped_body}\n{end_tag}\n"
+    else:
+        body = key.replace(begin_tag, "").replace(end_tag, "")
 
-    return key if key.endswith("\n") else key + "\n"
+    # Keep only valid base64 characters (A-Z, a-z, 0-9, +, /, =)
+    b64_clean = re.sub(r"[^A-Za-z0-9+/=]", "", body)
+    # Fix padding if needed
+    rem = len(b64_clean) % 4
+    if rem:
+        b64_clean += "=" * (4 - rem)
+
+    # Validate decode once to give clear message if key itself was truncated
+    try:
+        base64.b64decode(b64_clean, validate=True)
+    except Exception as exc:
+        raise ValueError(
+            "Your private_key in Streamlit Secrets looks incomplete/corrupted. "
+            "Please paste the complete 'private_key' from your downloaded JSON file."
+        ) from exc
+
+    wrapped_body = "\n".join(b64_clean[i : i + 64] for i in range(0, len(b64_clean), 64))
+    return f"{begin_tag}\n{wrapped_body}\n{end_tag}\n"
 
 
 @st.cache_resource
