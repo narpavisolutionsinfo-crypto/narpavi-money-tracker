@@ -15,7 +15,7 @@ st.set_page_config(
     page_title="Narpavi Money & Life Tracker",
     page_icon="💰",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
 APP_PASSWORD = str(st.secrets.get("APP_PASSWORD", "1234")).strip()
@@ -26,18 +26,14 @@ if "authenticated" not in st.session_state:
 if not st.session_state.authenticated:
     st.markdown(
         """
-        <div style="background:linear-gradient(90deg,#f59e0b,#facc15,#10b981);padding:16px 22px;border-radius:12px;margin-bottom:18px;">
+        <div style="background:linear-gradient(90deg,#f59e0b,#facc15,#10b981);padding:16px 20px;border-radius:14px;margin-bottom:16px;">
             <h2 style="margin:0;color:#0f172a;">🔐 Narpavi Money & Life Tracker</h2>
-            <p style="margin:4px 0 0 0;color:#1e293b;font-weight:500;">Secure Personal Finance, Reminders, Health & Property Hub</p>
+            <p style="margin:4px 0 0 0;color:#1e293b;font-weight:500;">Mobile & Laptop Lifetime-Free Finance, Reminders, Health & Projects Hub</p>
         </div>
         """,
         unsafe_allow_html=True,
     )
-    entered_pin = st.text_input(
-        "Enter App PIN / Password",
-        type="password",
-        placeholder="Enter 1234",
-    )
+    entered_pin = st.text_input("Enter App PIN / Password", type="password", placeholder="Enter 1234")
     if st.button("Unlock App", type="primary"):
         if entered_pin.strip() == APP_PASSWORD:
             st.session_state.authenticated = True
@@ -48,7 +44,7 @@ if not st.session_state.authenticated:
 
 
 # -------------------------------------------------
-# 2. PEM KEY NORMALIZER & GOOGLE SHEETS CLIENT
+# 2. PEM KEY NORMALIZER & CACHED GOOGLE SHEETS CLIENT
 # -------------------------------------------------
 def normalize_pem_key(raw_key: str) -> str:
     if not raw_key:
@@ -102,11 +98,16 @@ def get_gsheet_client():
     return gspread.authorize(creds)
 
 
-def get_sheet_id() -> str:
+@st.cache_resource
+def get_spreadsheet():
+    sheet_id = None
     for k in ["SHEET_ID", "sheet_id"]:
         if k in st.secrets and str(st.secrets[k]).strip():
-            return str(st.secrets[k]).strip()
-    raise KeyError("SHEET_ID")
+            sheet_id = str(st.secrets[k]).strip()
+            break
+    if not sheet_id:
+        raise KeyError("SHEET_ID")
+    return get_gsheet_client().open_by_key(sheet_id)
 
 
 def clean_currency_series(series: pd.Series) -> pd.Series:
@@ -129,25 +130,19 @@ def read_worksheet_df(spreadsheet, title: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-def append_to_sheet_safe(sheet_title: str, headers: list, row_values: list):
-    client = get_gsheet_client()
-    sh = client.open_by_key(get_sheet_id())
+def append_to_sheet_fast(sheet_title: str, headers: list, row_values: list):
+    sh = get_spreadsheet()
     try:
         ws = sh.worksheet(sheet_title)
-        existing = ws.get_all_values()
-        if not existing:
-            ws.append_row(headers, value_input_option="USER_ENTERED")
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=sheet_title, rows=200, cols=max(len(headers) + 2, 10))
         ws.append_row(headers, value_input_option="USER_ENTERED")
     ws.append_row(row_values, value_input_option="USER_ENTERED")
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=600)
 def load_all_data():
-    client = get_gsheet_client()
-    sh = client.open_by_key(get_sheet_id())
-
+    sh = get_spreadsheet()
     txns_df = read_worksheet_df(sh, "Transactions")
     cats_df = read_worksheet_df(sh, "Categories")
     accts_df = read_worksheet_df(sh, "Accounts")
@@ -167,6 +162,9 @@ def load_all_data():
             if amt_col in txns_df.columns:
                 txns_df["Amount"] = clean_currency_series(txns_df[amt_col])
                 break
+        if "Date" in txns_df.columns:
+            txns_df["Year"] = txns_df["Date"].dt.year.astype("Int64").astype(str)
+            txns_df["Month"] = txns_df["Date"].dt.to_period("M").astype(str)
 
     for df, cols in [
         (accts_df, ["Opening_Balance", "Current_Balance"]),
@@ -190,8 +188,22 @@ def load_all_data():
     return txns_df, cats_df, accts_df, budgets_df, rems_df, cal_df, health_df, proj_df, blood_df
 
 
+def make_food_badge_svg(title: str, tag: str, bg_hex: str, accent_hex: str) -> str:
+    safe_title = title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")[:18]
+    safe_tag = tag.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")[:22]
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="78" viewBox="0 0 240 78">'
+        f'<rect x="0" y="0" width="240" height="78" rx="12" fill="{bg_hex}" stroke="{accent_hex}" stroke-width="2"/>'
+        f'<circle cx="34" cy="39" r="20" fill="{accent_hex}" opacity="0.18"/>'
+        f'<circle cx="34" cy="39" r="10" fill="{accent_hex}"/>'
+        f'<text x="64" y="34" font-family="Arial, sans-serif" font-size="14" font-weight="bold" fill="#0f172a">{safe_title}</text>'
+        f'<text x="64" y="54" font-family="Arial, sans-serif" font-size="11" fill="#334155">{safe_tag}</text>'
+        f'</svg>'
+    )
+
+
 # -------------------------------------------------
-# 3. LOAD DATA & SIDEBAR CONTROLS
+# 3. LOAD DATA & SIDEBAR / TOP FILTERS
 # -------------------------------------------------
 try:
     (
@@ -212,139 +224,134 @@ except Exception as e:
 with st.sidebar:
     st.markdown(
         """
-        <div style="background:linear-gradient(135deg,#1d4ed8,#0ea5e9);padding:12px 14px;border-radius:10px;color:white;margin-bottom:10px;">
-            <div style="font-size:18px;font-weight:700;">💎 Narpavi Tracker</div>
-            <div style="font-size:12px;opacity:0.9;">Money • Reminders • Health • Projects</div>
+        <div style="background:linear-gradient(135deg,#1d4ed8,#0ea5e9);padding:12px 14px;border-radius:12px;color:white;margin-bottom:10px;">
+            <div style="font-size:17px;font-weight:700;">💎 Narpavi Tracker</div>
+            <div style="font-size:12px;opacity:0.92;">Year • Month • Category • Health</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
-    col_s1, col_s2 = st.columns(2)
-    if col_s1.button("🔄 Sync", use_container_width=True):
+    sb1, sb2 = st.columns(2)
+    if sb1.button("🔄 Sync", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
-    if col_s2.button("🔒 Lock", use_container_width=True):
+    if sb2.button("🔒 Lock", use_container_width=True):
         st.session_state.authenticated = False
         st.rerun()
 
-    st.divider()
-    st.markdown("#### 🎯 Transaction Filters")
-
-    filtered_df = txns_df.copy()
-    if not filtered_df.empty:
-        if "Type" in filtered_df.columns:
-            types = sorted(filtered_df["Type"].dropna().astype(str).unique().tolist())
-            selected_types = st.multiselect("Type", types, default=types)
-            if selected_types:
-                filtered_df = filtered_df[filtered_df["Type"].astype(str).isin(selected_types)]
-
-        if "Cashbook" in filtered_df.columns:
-            books = sorted(filtered_df["Cashbook"].dropna().astype(str).unique().tolist())
-            selected_books = st.multiselect("Cashbook", books, default=books)
-            if selected_books:
-                filtered_df = filtered_df[filtered_df["Cashbook"].astype(str).isin(selected_books)]
-
-        if "Date" in filtered_df.columns and filtered_df["Date"].notna().any():
-            min_d = filtered_df["Date"].min().date()
-            max_d = filtered_df["Date"].max().date()
-            date_range = st.date_input("Date Range", value=(min_d, max_d), min_value=min_d, max_value=max_d)
-            if isinstance(date_range, tuple) and len(date_range) == 2:
-                start_d, end_d = date_range
-                filtered_df = filtered_df[
-                    (filtered_df["Date"].dt.date >= start_d) & (filtered_df["Date"].dt.date <= end_d)
-                ]
-
-
-# -------------------------------------------------
-# 4. TOP BANNER & KPI CARDS
-# -------------------------------------------------
 st.markdown(
     """
-    <div style="background:linear-gradient(90deg,#f59e0b 0%,#facc15 50%,#34d399 100%);padding:16px 22px;border-radius:14px;margin-bottom:16px;box-shadow:0 4px 12px rgba(0,0,0,0.08);">
-        <h2 style="margin:0;color:#0f172a;">💰 Narpavi Money & Daily Life Command Center</h2>
-        <p style="margin:4px 0 0 0;color:#1e293b;font-size:14px;">Live Google Sheet Sync • Colorful Analytics • Reminders • Health & Diet • Construction & Rent</p>
+    <div style="background:linear-gradient(90deg,#f59e0b 0%,#facc15 48%,#10b981 100%);padding:14px 18px;border-radius:14px;margin-bottom:12px;">
+        <h2 style="margin:0;color:#0f172a;font-size:22px;">💰 Narpavi Money & Daily Life Hub</h2>
+        <p style="margin:3px 0 0 0;color:#1e293b;font-size:13px;">Year & Month Filter • Category View • Reminders • TN Veg & Non-Veg Nutrition • Savings & Projects</p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
+# Year, Month, Category & Cashbook Filter Bar (Mobile & Desktop Friendly)
+filtered_df = txns_df.copy()
+if not filtered_df.empty:
+    f_col1, f_col2, f_col3, f_col4 = st.columns(4)
+
+    years_avail = ["All"] + sorted([y for y in filtered_df.get("Year", pd.Series(dtype=str)).dropna().unique().tolist() if y and y != "<NA>"], reverse=True)
+    sel_year = f_col1.selectbox("📅 Year", years_avail, index=0)
+    if sel_year != "All" and "Year" in filtered_df.columns:
+        filtered_df = filtered_df[filtered_df["Year"] == sel_year]
+
+    months_avail = ["All"] + sorted([m for m in filtered_df.get("Month", pd.Series(dtype=str)).dropna().unique().tolist() if m and m != "NaT"], reverse=True)
+    sel_month = f_col2.selectbox("🗓️ Month", months_avail, index=0)
+    if sel_month != "All" and "Month" in filtered_df.columns:
+        filtered_df = filtered_df[filtered_df["Month"] == sel_month]
+
+    cats_avail = ["All"] + sorted(filtered_df.get("Category", pd.Series(dtype=str)).dropna().astype(str).unique().tolist())
+    sel_cat = f_col3.selectbox("🏷️ Category", cats_avail, index=0)
+    if sel_cat != "All" and "Category" in filtered_df.columns:
+        filtered_df = filtered_df[filtered_df["Category"].astype(str) == sel_cat]
+
+    books_avail = ["All"] + sorted(filtered_df.get("Cashbook", pd.Series(dtype=str)).dropna().astype(str).unique().tolist())
+    sel_book = f_col4.selectbox("💼 Cashbook", books_avail, index=0)
+    if sel_book != "All" and "Cashbook" in filtered_df.columns:
+        filtered_df = filtered_df[filtered_df["Cashbook"].astype(str) == sel_book]
+
+
+# -------------------------------------------------
+# 4. COLOURFUL KPI CARDS
+# -------------------------------------------------
 total_income = 0.0
 total_expense = 0.0
 if not filtered_df.empty and "Amount" in filtered_df.columns and "Type" in filtered_df.columns:
-    total_income = filtered_df.loc[
-        filtered_df["Type"].astype(str).str.lower() == "income", "Amount"
-    ].sum()
-    total_expense = filtered_df.loc[
-        filtered_df["Type"].astype(str).str.lower() == "expense", "Amount"
-    ].sum()
+    total_income = filtered_df.loc[filtered_df["Type"].astype(str).str.lower() == "income", "Amount"].sum()
+    total_expense = filtered_df.loc[filtered_df["Type"].astype(str).str.lower() == "expense", "Amount"].sum()
 
 net_balance = total_income - total_expense
-pending_rems = len(rems_df) if not rems_df.empty else 0
+rem_count = len(rems_df) if not rems_df.empty else 0
 
 k1, k2, k3, k4 = st.columns(4)
 k1.markdown(
     f"""
-    <div style="background:linear-gradient(135deg,#dcfce7,#86efac);padding:14px;border-radius:12px;border-left:6px solid #16a34a;">
-        <div style="font-size:13px;color:#14532d;font-weight:600;">📈 Total Income</div>
-        <div style="font-size:24px;color:#052e16;font-weight:800;">₹ {total_income:,.2f}</div>
+    <div style="background:linear-gradient(135deg,#dcfce7,#86efac);padding:12px 14px;border-radius:12px;border-left:6px solid #16a34a;margin-bottom:8px;">
+        <div style="font-size:12px;color:#14532d;font-weight:700;">📈 TOTAL INCOME</div>
+        <div style="font-size:21px;color:#052e16;font-weight:800;">₹ {total_income:,.2f}</div>
     </div>
     """,
     unsafe_allow_html=True,
 )
 k2.markdown(
     f"""
-    <div style="background:linear-gradient(135deg,#fee2e2,#fca5a5);padding:14px;border-radius:12px;border-left:6px solid #dc2626;">
-        <div style="font-size:13px;color:#7f1d1d;font-weight:600;">📉 Total Expense</div>
-        <div style="font-size:24px;color:#450a0a;font-weight:800;">₹ {total_expense:,.2f}</div>
+    <div style="background:linear-gradient(135deg,#fee2e2,#fca5a5);padding:12px 14px;border-radius:12px;border-left:6px solid #dc2626;margin-bottom:8px;">
+        <div style="font-size:12px;color:#7f1d1d;font-weight:700;">📉 TOTAL EXPENSE</div>
+        <div style="font-size:21px;color:#450a0a;font-weight:800;">₹ {total_expense:,.2f}</div>
     </div>
     """,
     unsafe_allow_html=True,
 )
 k3.markdown(
     f"""
-    <div style="background:linear-gradient(135deg,#dbeafe,#93c5fd);padding:14px;border-radius:12px;border-left:6px solid #2563eb;">
-        <div style="font-size:13px;color:#1e3a8a;font-weight:600;">💳 Net Balance</div>
-        <div style="font-size:24px;color:#172554;font-weight:800;">₹ {net_balance:,.2f}</div>
+    <div style="background:linear-gradient(135deg,#dbeafe,#93c5fd);padding:12px 14px;border-radius:12px;border-left:6px solid #2563eb;margin-bottom:8px;">
+        <div style="font-size:12px;color:#1e3a8a;font-weight:700;">💳 NET BALANCE</div>
+        <div style="font-size:21px;color:#172554;font-weight:800;">₹ {net_balance:,.2f}</div>
     </div>
     """,
     unsafe_allow_html=True,
 )
 k4.markdown(
     f"""
-    <div style="background:linear-gradient(135deg,#fef3c7,#fde68a);padding:14px;border-radius:12px;border-left:6px solid #d97706;">
-        <div style="font-size:13px;color:#78350f;font-weight:600;">🔔 Active Reminders</div>
-        <div style="font-size:24px;color:#451a03;font-weight:800;">{pending_rems} Items</div>
+    <div style="background:linear-gradient(135deg,#fef3c7,#fde68a);padding:12px 14px;border-radius:12px;border-left:6px solid #d97706;margin-bottom:8px;">
+        <div style="font-size:12px;color:#78350f;font-weight:700;">🔔 REMINDERS</div>
+        <div style="font-size:21px;color:#451a03;font-weight:800;">{rem_count} Items</div>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-st.write("")
 
 # -------------------------------------------------
-# 5. MAIN MULTI-MODULE TABS
+# 5. MAIN MODULES
 # -------------------------------------------------
 (
     tab_money,
     tab_rems,
     tab_health,
+    tab_savings,
     tab_charity,
     tab_projects,
     tab_sheets,
 ) = st.tabs(
     [
-        "💸 Money & Charts",
-        "🔔 Reminders Hub",
-        "🥗 Health, Diet & Cooking",
+        "💸 Money & Category",
+        "🔔 Reminders",
+        "🥗 TN Veg & Non-Veg Diet",
+        "🏦 Savings & Maintenance",
         "❤️ Donations & Blood",
         "🏗️ Construction & Rent",
-        "📊 All Sheets Explorer",
+        "📊 Sheets Data",
     ]
 )
 
-# --- TAB 1: MONEY & CHARTS ---
+# --- TAB 1: MONEY, MONTH/YEAR & CATEGORY ---
 with tab_money:
-    with st.expander("➕ Add New Transaction (Saves Directly to Google Sheet)", expanded=False):
+    with st.expander("➕ Add New Transaction (Saves to Google Sheet)", expanded=False):
         with st.form("add_txn_form", clear_on_submit=True):
             f1, f2, f3 = st.columns(3)
             txn_date = f1.date_input("Date", value=date.today())
@@ -353,8 +360,6 @@ with tab_money:
             cat_options = []
             if not cats_df.empty and "Category_Name" in cats_df.columns:
                 cat_options = sorted(cats_df["Category_Name"].dropna().astype(str).unique().tolist())
-            elif not cats_df.empty and "Category" in cats_df.columns:
-                cat_options = sorted(cats_df["Category"].dropna().astype(str).unique().tolist())
 
             txn_category = f3.selectbox(
                 "Category",
@@ -377,7 +382,6 @@ with tab_money:
 
             f4, f5, f6 = st.columns(3)
             txn_amount = f4.number_input("Amount (₹)", min_value=0.0, step=10.0, format="%.2f")
-
             book_options = []
             if not accts_df.empty and "Cashbook_Group" in accts_df.columns:
                 book_options = sorted(accts_df["Cashbook_Group"].dropna().astype(str).unique().tolist())
@@ -390,18 +394,17 @@ with tab_money:
             f7, f8 = st.columns(2)
             from_acct = f7.text_input("From Account", value="Bank Account" if txn_type != "Income" else "")
             to_acct = f8.text_input("To Account", value="Bank Account" if txn_type == "Income" else "")
-            txn_notes = st.text_input("Sub Note / Description", placeholder="e.g., Recharge, Tax, Rent, Maintenance")
+            txn_notes = st.text_input("Sub Note", placeholder="Details / note")
 
-            submitted = st.form_submit_button("💾 Save to Google Sheet", type="primary")
-            if submitted:
+            if st.form_submit_button("💾 Save to Google Sheet", type="primary"):
                 if txn_amount <= 0:
                     st.warning("Please enter an amount greater than 0.")
                 else:
                     try:
-                        client = get_gsheet_client()
-                        ws = client.open_by_key(get_sheet_id()).worksheet("Transactions")
-                        existing_rows = len(ws.get_all_values())
-                        new_txn_id = f"TXN-{1000 + max(existing_rows, 1)}"
+                        sh = get_spreadsheet()
+                        ws = sh.worksheet("Transactions")
+                        id_col_len = len(ws.col_values(1))
+                        new_txn_id = f"TXN-{1000 + max(id_col_len, 1)}"
                         row = [
                             new_txn_id,
                             txn_date.strftime("%Y-%m-%d"),
@@ -417,28 +420,40 @@ with tab_money:
                         ]
                         ws.append_row(row, value_input_option="USER_ENTERED")
                         st.cache_data.clear()
-                        st.success(f"✅ Saved {new_txn_id} to Transactions sheet!")
+                        st.success(f"✅ Saved {new_txn_id}!")
                         st.rerun()
                     except Exception as save_err:
                         st.error(f"Could not save transaction: {save_err}")
 
     if filtered_df.empty:
-        st.info("No transactions match the current filter.")
+        st.info("No transactions match the selected Year/Month/Category filter.")
     else:
+        # Month-wise summary table
+        if "Month" in filtered_df.columns and "Type" in filtered_df.columns and "Amount" in filtered_df.columns:
+            st.markdown("#### 🗓️ Month-Wise Summary")
+            m_piv = (
+                filtered_df.pivot_table(
+                    index="Month",
+                    columns="Type",
+                    values="Amount",
+                    aggfunc="sum",
+                    fill_value=0.0,
+                )
+                .reset_index()
+                .sort_values("Month", ascending=False)
+            )
+            st.dataframe(m_piv, use_container_width=True, hide_index=True)
+
+        # Category-wise summary table & charts
         c_left, c_right = st.columns(2)
         exp_df = filtered_df[filtered_df.get("Type", pd.Series(dtype=str)).astype(str).str.lower() == "expense"]
         if not exp_df.empty and "Category" in exp_df.columns and "Amount" in exp_df.columns:
-            cat_group = exp_df.groupby("Category", as_index=False)["Amount"].sum()
-            fig_pie = px.pie(
-                cat_group,
-                values="Amount",
-                names="Category",
-                title="🎨 Expense Breakdown by Category",
-                hole=0.35,
-            )
+            cat_group = exp_df.groupby("Category", as_index=False)["Amount"].sum().sort_values("Amount", ascending=False)
+            fig_pie = px.pie(cat_group, values="Amount", names="Category", title="🎨 Expense by Category", hole=0.35)
             c_left.plotly_chart(fig_pie, use_container_width=True)
+            c_left.dataframe(cat_group, use_container_width=True, hide_index=True)
         else:
-            c_left.info("No expense rows available for chart.")
+            c_left.info("No expense rows in current selection.")
 
         if "Date" in filtered_df.columns and "Amount" in filtered_df.columns:
             daily_group = (
@@ -454,31 +469,25 @@ with tab_money:
                     y="Amount",
                     color="Type" if "Type" in daily_group.columns else None,
                     barmode="group",
-                    title="📊 Daily Income vs Expense vs Transfer",
+                    title="📊 Daily Income / Expense / Transfer",
                 )
                 c_right.plotly_chart(fig_bar, use_container_width=True)
 
-        st.markdown("#### 📋 Transactions Ledger")
-        disp_txns = filtered_df.copy()
+        st.markdown("#### 📋 Filtered Transactions")
+        disp_txns = filtered_df.drop(columns=["Year", "Month"], errors="ignore").copy()
         if "Date" in disp_txns.columns:
             disp_txns["Date"] = disp_txns["Date"].dt.strftime("%Y-%m-%d")
         st.dataframe(disp_txns, use_container_width=True, hide_index=True)
 
-        if not cal_df.empty:
-            st.markdown("#### 📅 Daily Calendar Summary (Sheet)")
-            disp_cal = cal_df.drop(columns=["Date_dt"], errors="ignore")
-            st.dataframe(disp_cal, use_container_width=True, hide_index=True)
 
-
-# --- TAB 2: REMINDERS HUB ---
+# --- TAB 2: REMINDERS (CATEGORY FILTER + COLOUR CARDS) ---
 with tab_rems:
-    st.markdown("### 🔔 All Reminders (Recharge, Taxes, Birthdays, Bills, Rent, Diet & Checkups)")
-    st.caption("Covers Recharge, Taxes, Birthdays, Bills, Rent, Walking/Diet checkups & custom reminders.")
+    st.markdown("### 🔔 Reminders Hub (Recharge, Taxes, Birthdays, Bills, Rent & Health)")
 
-    with st.expander("➕ Add New Reminder to Google Sheet", expanded=False):
+    with st.expander("➕ Add New Reminder", expanded=False):
         with st.form("add_rem_form", clear_on_submit=True):
             r1, r2, r3 = st.columns(3)
-            rem_title = r1.text_input("Reminder Title", placeholder="e.g., Birthday / Income Tax / Mobile Recharge")
+            rem_title = r1.text_input("Reminder Title", placeholder="e.g., Birthday / Tax / Recharge")
             rem_type = r2.selectbox("Type", ["Expense", "Income", "Health", "Personal", "Tax", "Birthday"])
             rem_cat = r3.selectbox(
                 "Category",
@@ -496,26 +505,24 @@ with tab_rems:
                     "Other",
                 ],
             )
-
             r4, r5, r6 = st.columns(3)
             rem_amt = r4.number_input("Expected Amount (₹)", min_value=0.0, step=50.0, format="%.2f")
             rem_due = r5.date_input("Due Date", value=date.today())
             rem_freq = r6.selectbox("Frequency", ["One-Time", "Daily", "Weekly", "Monthly", "Bi-Monthly", "Yearly"])
-
             r7, r8 = st.columns(2)
             rem_days_before = r7.number_input("Remind Days Before", min_value=0, max_value=60, value=2)
-            rem_notes = r8.text_input("Notes", placeholder="Details / person name / plan details")
+            rem_notes = r8.text_input("Notes", placeholder="Details")
 
             if st.form_submit_button("💾 Add Reminder", type="primary"):
                 if not rem_title.strip():
                     st.warning("Please enter a Reminder Title.")
                 else:
                     try:
-                        client = get_gsheet_client()
-                        ws = client.open_by_key(get_sheet_id()).worksheet("Reminders")
-                        next_num = len(ws.get_all_values())
+                        sh = get_spreadsheet()
+                        ws = sh.worksheet("Reminders")
+                        next_num = len(ws.col_values(1))
                         rem_id = f"REM-{next_num:02d}"
-                        append_to_sheet_safe(
+                        append_to_sheet_fast(
                             "Reminders",
                             [
                                 "Reminder_ID",
@@ -549,10 +556,14 @@ with tab_rems:
                         st.error(f"Could not save reminder: {rem_err}")
 
     if rems_df.empty:
-        st.info("No reminders found in Reminders sheet yet.")
+        st.info("No reminders found yet.")
     else:
+        rem_cats = ["All"] + sorted(rems_df.get("Category", pd.Series(dtype=str)).dropna().astype(str).unique().tolist())
+        sel_rem_cat = st.selectbox("Filter Reminders by Category", rem_cats, index=0)
+        view_rems = rems_df if sel_rem_cat == "All" else rems_df[rems_df["Category"].astype(str) == sel_rem_cat]
+
         today_ts = pd.Timestamp(date.today())
-        for _, r in rems_df.iterrows():
+        for _, r in view_rems.iterrows():
             due_val = r.get("Due_Date_dt", pd.NaT)
             status_str = str(r.get("Status", "Pending"))
             badge_bg = "#fef3c7"
@@ -564,7 +575,7 @@ with tab_rems:
                 if diff_days < 0:
                     badge_bg = "#fee2e2"
                     badge_border = "#ef4444"
-                    days_msg = f"Overdue by {abs(diff_days)} day(s)"
+                    days_msg = f"Overdue {abs(diff_days)}d"
                 elif diff_days == 0:
                     badge_bg = "#ffedd5"
                     badge_border = "#f97316"
@@ -572,18 +583,19 @@ with tab_rems:
                 else:
                     badge_bg = "#dcfce7"
                     badge_border = "#22c55e"
-                    days_msg = f"Due in {diff_days} day(s)"
+                    days_msg = f"In {diff_days}d"
 
-            amt_display = f"₹ {float(r.get('Expected_Amount', 0.0)):,.2f}" if float(r.get("Expected_Amount", 0.0)) > 0 else "Personal / Event"
+            amt_val = float(r.get("Expected_Amount", 0.0))
+            amt_display = f"₹ {amt_val:,.2f}" if amt_val > 0 else "Event / Goal"
             st.markdown(
                 f"""
-                <div style="background:{badge_bg};border-left:6px solid {badge_border};padding:12px 16px;border-radius:10px;margin-bottom:10px;">
+                <div style="background:{badge_bg};border-left:6px solid {badge_border};padding:10px 14px;border-radius:10px;margin-bottom:8px;">
                     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;">
-                        <strong style="font-size:16px;color:#0f172a;">📌 {r.get('Title', '')} <span style="font-size:13px;color:#334155;">({r.get('Category', '')} • {r.get('Frequency', '')})</span></strong>
-                        <span style="font-weight:700;color:#0f172a;">{amt_display} • {days_msg}</span>
+                        <strong style="font-size:14px;color:#0f172a;">📌 {r.get('Title', '')} <span style="font-size:12px;color:#334155;">[{r.get('Category', '')} • {r.get('Frequency', '')}]</span></strong>
+                        <span style="font-weight:700;color:#0f172a;font-size:13px;">{amt_display} • {days_msg}</span>
                     </div>
-                    <div style="font-size:13px;color:#1e293b;margin-top:4px;">
-                        Due Date: <b>{r.get('Due_Date', '')}</b> | Status: <b>{status_str}</b> | Notes: {r.get('Notes', '')}
+                    <div style="font-size:12px;color:#1e293b;margin-top:3px;">
+                        Due: <b>{r.get('Due_Date', '')}</b> | Status: <b>{status_str}</b> | {r.get('Notes', '')}
                     </div>
                 </div>
                 """,
@@ -591,138 +603,149 @@ with tab_rems:
             )
 
 
-# --- TAB 3: HEALTH, DIET, VEGETABLES & HEALTHY COOKING ---
+# --- TAB 3: HEALTH, TN VEGETABLES & NON-VEG NUTRITION ---
 with tab_health:
-    st.markdown("### 🥗 Personal Health, Protein, Walking Steps, Water Intake & Healthy Cooking")
+    st.markdown("### 🥗 Health Calculator, Tamil Nadu Vegetables & Non-Veg Nutrition")
 
     h1, h2, h3 = st.columns(3)
     height_cm = h1.number_input("Height (cm)", min_value=100.0, max_value=230.0, value=170.0, step=1.0)
     weight_kg = h2.number_input("Weight (kg)", min_value=30.0, max_value=200.0, value=70.0, step=0.5)
-    activity_level = h3.selectbox(
-        "Activity Level",
-        ["Light / Desk", "Moderate Walk", "Active / Workout"],
-        index=1,
-    )
+    activity_level = h3.selectbox("Activity Level", ["Light / Desk", "Moderate Walk", "Active / Workout"], index=1)
 
     height_m = height_cm / 100.0
     bmi = weight_kg / (height_m * height_m) if height_m > 0 else 0.0
-
     protein_mult = {"Light / Desk": 0.9, "Moderate Walk": 1.1, "Active / Workout": 1.4}[activity_level]
     target_protein_g = round(weight_kg * protein_mult, 1)
-
     steps_target = {"Light / Desk": 7000, "Moderate Walk": 9000, "Active / Workout": 11000}[activity_level]
     water_liters = round((weight_kg * 0.033) + (0.4 if activity_level == "Active / Workout" else 0.0), 2)
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("BMI", f"{bmi:.1f}", "Healthy: 18.5–24.9")
-    m2.metric("Daily Protein Target", f"{target_protein_g} g", f"{protein_mult}g / kg")
-    m3.metric("Daily Walking Target", f"{steps_target:,} steps", "Brisk / Steady walk")
-    m4.metric("Daily Water Target", f"{water_liters:.2f} L", "~33 ml / kg")
+    m1.metric("BMI", f"{bmi:.1f}", "Target 18.5–24.9")
+    m2.metric("Daily Protein", f"{target_protein_g} g", f"{protein_mult}g/kg")
+    m3.metric("Daily Steps", f"{steps_target:,}", "Walk goal")
+    m4.metric("Daily Water", f"{water_liters:.2f} L", "~33ml/kg")
 
     st.divider()
+    st.markdown("#### 🌿 Tamil Nadu Vegetables & 🍗 Non-Veg Nutrition (Per 100g)")
 
-    st.markdown("#### 🥦 Vegetables Nutrition Guide (Protein, Fiber & Benefits per 100g)")
-    veggies_data = [
-        {
-            "Vegetable": "🌿 Drumstick Leaves (Murungai Keerai)",
-            "Protein_g": 6.4,
-            "Fiber_g": 2.0,
-            "Benefits": "High iron, calcium & antioxidants; supports immunity and digestion.",
-        },
-        {
-            "Vegetable": "🟢 Green Peas (Pachai Pattani)",
-            "Protein_g": 7.2,
-            "Fiber_g": 5.5,
-            "Benefits": "Strong plant protein & fiber combo; keeps full longer and supports gut health.",
-        },
-        {
-            "Vegetable": "🥬 Spinach / Palak (Keerai)",
-            "Protein_g": 2.9,
-            "Fiber_g": 3.5,
-            "Benefits": "Rich in iron, folate & vitamins; low calorie and good for blood/energy.",
-        },
-        {
-            "Vegetable": "🥦 Broccoli",
-            "Protein_g": 2.8,
-            "Fiber_g": 2.6,
-            "Benefits": "Packed with vitamin C, fiber & plant compounds; great for weight & heart health.",
-        },
-        {
-            "Vegetable": "🥕 Carrots",
-            "Protein_g": 1.0,
-            "Fiber_g": 3.0,
-            "Benefits": "High beta-carotene (Vitamin A) & fiber; supports eye health and digestion.",
-        },
-        {
-            "Vegetable": "🫛 Green Beans (Avarakkai / Beans)",
-            "Protein_g": 1.8,
-            "Fiber_g": 3.3,
-            "Benefits": "Light, high-fiber vegetable that pairs easily with dal, poriyal, or stir-fry.",
-        },
+    tn_veg_items = [
+        {"Name": "Pachai Pattani (Green Peas)", "Group": "Veg", "Protein_100g": 7.3, "Fiber_100g": 6.3, "Kcal_100g": 81, "Bg": "#dcfce7", "Accent": "#15803d", "Benefits": "High plant protein & fiber; great for poriyal, masala & kootu."},
+        {"Name": "Murungai Keerai (Drumstick Leaves)", "Group": "Veg", "Protein_100g": 6.4, "Fiber_100g": 8.2, "Kcal_100g": 67, "Bg": "#d1fae5", "Accent": "#047857", "Benefits": "Rich in iron, calcium & fiber; ideal for soup, poriyal & kootu."},
+        {"Name": "Agathi Keerai", "Group": "Veg", "Protein_100g": 8.0, "Fiber_100g": 8.6, "Kcal_100g": 71, "Bg": "#dcfce7", "Accent": "#166534", "Benefits": "High protein & fiber greens; good for periodic traditional meals."},
+        {"Name": "Palak Keerai (Spinach)", "Group": "Veg", "Protein_100g": 2.1, "Fiber_100g": 3.5, "Kcal_100g": 26, "Bg": "#ecfdf5", "Accent": "#059669", "Benefits": "Iron, folate & low calories; great for kootu, dal & soup."},
+        {"Name": "Avarakkai (Broad/Cluster Beans)", "Group": "Veg", "Protein_100g": 3.6, "Fiber_100g": 4.8, "Kcal_100g": 40, "Bg": "#f0fdf4", "Accent": "#16a34a", "Benefits": "Good fiber & plant protein for everyday poriyal."},
+        {"Name": "Pudalangai (Snake Gourd)", "Group": "Veg", "Protein_100g": 1.0, "Fiber_100g": 2.2, "Kcal_100g": 17, "Bg": "#f7fee7", "Accent": "#65a30d", "Benefits": "Light, hydrating vegetable; great for kootu with moong dal."},
+        {"Name": "Pagarkai (Bitter Gourd)", "Group": "Veg", "Protein_100g": 1.6, "Fiber_100g": 2.8, "Kcal_100g": 25, "Bg": "#ecfccb", "Accent": "#4d7c0f", "Benefits": "Fiber & micronutrients; best lightly sautéed with minimal oil."},
+        {"Name": "Kathirikkai (Brinjal)", "Group": "Veg", "Protein_100g": 1.5, "Fiber_100g": 3.0, "Kcal_100g": 25, "Bg": "#f3e8ff", "Accent": "#7e22ce", "Benefits": "Antioxidants & fiber; suits sambar, poriyal & gravy."},
+        {"Name": "Vendakkai (Okra / Bhindi)", "Group": "Veg", "Protein_100g": 2.1, "Fiber_100g": 3.2, "Kcal_100g": 30, "Bg": "#fef9c3", "Accent": "#ca8a04", "Benefits": "Mucilage fiber supports digestion; cook dry-fry/poriyal with low oil."},
+        {"Name": "Carrot", "Group": "Veg", "Protein_100g": 1.0, "Fiber_100g": 3.0, "Kcal_100g": 41, "Bg": "#ffedd5", "Accent": "#ea580c", "Benefits": "Beta-carotene (Vitamin A) & fiber; good raw or in poriyal/kootu."},
+        {"Name": "Cauliflower & Broccoli", "Group": "Veg", "Protein_100g": 2.5, "Fiber_100g": 2.6, "Kcal_100g": 28, "Bg": "#e0f2fe", "Accent": "#0284c7", "Benefits": "Low calorie, vitamin C & fiber; great steamed or stir-fried."},
+        {"Name": "Surakkai (Bottle Gourd)", "Group": "Veg", "Protein_100g": 0.5, "Fiber_100g": 2.1, "Kcal_100g": 12, "Bg": "#f0f9ff", "Accent": "#0369a1", "Benefits": "Very high water content & light digestion; great for kootu/soup."},
     ]
-    veg_df = pd.DataFrame(veggies_data)
-    st.dataframe(veg_df, use_container_width=True, hide_index=True)
 
-    st.markdown("#### 🍳 Healthy Cooking Ideas & Daily Diet Plan")
-    c_diet1, c_diet2 = st.columns(2)
-    with c_diet1:
+    non_veg_items = [
+        {"Name": "Chicken Breast (Cooked)", "Group": "Non-Veg", "Protein_100g": 31.0, "Fiber_100g": 0.0, "Kcal_100g": 165, "Bg": "#fee2e2", "Accent": "#dc2626", "Benefits": "Leanest high-protein non-veg; ideal grilled, boiled, or pepper-roasted."},
+        {"Name": "Chicken Thigh / Leg (Cooked)", "Group": "Non-Veg", "Protein_100g": 26.0, "Fiber_100g": 0.0, "Kcal_100g": 209, "Bg": "#ffedd5", "Accent": "#ea580c", "Benefits": "Rich flavor & good protein; trim excess fat & avoid deep frying."},
+        {"Name": "Mutton / Goat Lean (Cooked)", "Group": "Non-Veg", "Protein_100g": 25.5, "Fiber_100g": 0.0, "Kcal_100g": 195, "Bg": "#fce7f3", "Accent": "#db2777", "Benefits": "High protein, iron & B12; enjoy lean cuts in moderation."},
+        {"Name": "Fish (Vanjaram / Rohu / Pomfret)", "Group": "Non-Veg", "Protein_100g": 21.5, "Fiber_100g": 0.0, "Kcal_100g": 135, "Bg": "#e0f2fe", "Accent": "#0284c7", "Benefits": "Complete protein + omega-3 fatty acids; great in kuzhambu or pan-seared."},
+        {"Name": "Prawns (Cooked)", "Group": "Non-Veg", "Protein_100g": 24.0, "Fiber_100g": 0.0, "Kcal_100g": 110, "Bg": "#ffe4e6", "Accent": "#e11d48", "Benefits": "High protein & low fat; great in light masala/tawa style."},
+        {"Name": "Crab (Cooked)", "Group": "Non-Veg", "Protein_100g": 18.0, "Fiber_100g": 0.0, "Kcal_100g": 120, "Bg": "#fef3c7", "Accent": "#d97706", "Benefits": "Protein, zinc & minerals; great in traditional nandu rasam/curry."},
+        {"Name": "Whole Egg (Boiled, ~100g / 2 eggs)", "Group": "Non-Veg", "Protein_100g": 13.0, "Fiber_100g": 0.0, "Kcal_100g": 155, "Bg": "#fef9c3", "Accent": "#ca8a04", "Benefits": "~6.3g protein per large egg + choline & vitamin D; easy daily protein."},
+    ]
+
+    all_foods = tn_veg_items + non_veg_items
+    food_names = [f"{item['Name']} ({item['Group']})" for item in all_foods]
+
+    calc_c1, calc_c2, calc_c3 = st.columns(3)
+    sel_food_label = calc_c1.selectbox("⚖️ Select Food Item", food_names)
+    grams_input = calc_c2.number_input("Quantity (Grams)", min_value=10, max_value=1000, value=100, step=10)
+    chosen_food = next(item for item in all_foods if f"{item['Name']} ({item['Group']})" == sel_food_label)
+    factor = grams_input / 100.0
+    calc_protein = round(chosen_food["Protein_100g"] * factor, 1)
+    calc_fiber = round(chosen_food["Fiber_100g"] * factor, 1)
+    calc_kcal = round(chosen_food["Kcal_100g"] * factor, 0)
+    calc_c3.info(f"**{grams_input}g** → Protein: **{calc_protein}g** | Fiber: **{calc_fiber}g** | Energy: **{calc_kcal:.0f} kcal**")
+
+    veg_tab, nonveg_tab = st.tabs(["🥦 Tamil Nadu Vegetables (Images & Nutrition)", "🍗 Non-Veg Foods (Images & Nutrition)"])
+
+    with veg_tab:
+        for i in range(0, len(tn_veg_items), 3):
+            cols = st.columns(3)
+            for j, item in enumerate(tn_veg_items[i : i + 3]):
+                with cols[j]:
+                    svg_badge = make_food_badge_svg(
+                        item["Name"],
+                        f"P:{item['Protein_100g']}g • F:{item['Fiber_100g']}g • {item['Kcal_100g']}kcal",
+                        item["Bg"],
+                        item["Accent"],
+                    )
+                    st.markdown(svg_badge, unsafe_allow_html=True)
+                    st.caption(item["Benefits"])
+
+    with nonveg_tab:
+        for i in range(0, len(non_veg_items), 3):
+            cols = st.columns(3)
+            for j, item in enumerate(non_veg_items[i : i + 3]):
+                with cols[j]:
+                    svg_badge = make_food_badge_svg(
+                        item["Name"],
+                        f"P:{item['Protein_100g']}g • F:{item['Fiber_100g']}g • {item['Kcal_100g']}kcal",
+                        item["Bg"],
+                        item["Accent"],
+                    )
+                    st.markdown(svg_badge, unsafe_allow_html=True)
+                    st.caption(item["Benefits"])
+
+    st.markdown("#### 🍳 Healthy Cooking & Daily Diet Plan")
+    dc1, dc2 = st.columns(2)
+    with dc1:
         st.markdown(
             """
-            <div style="background:#f0fdf4;border-left:5px solid #16a34a;padding:14px;border-radius:10px;">
-                <h4 style="margin-top:0;color:#14532d;">🥗 Sample Balanced Day Plan</h4>
-                <ul style="margin-bottom:0;color:#1e293b;">
-                    <li><b>Morning:</b> 2 glasses water + soaked almonds/seeds + light walk.</li>
-                    <li><b>Breakfast:</b> Millet/oats/dosa + sambar/dal/egg/sprouts for morning protein.</li>
-                    <li><b>Lunch:</b> Controlled rice/chapati + 1 katori dal/legumes + vegetable poriyal/kootu + curd.</li>
-                    <li><b>Evening:</b> Green tea / fruit + handful of roasted chana/nuts.</li>
-                    <li><b>Dinner:</b> Light early dinner (chapati/millet + veggie soup/sabzi) for easy digestion.</li>
+            <div style="background:#f0fdf4;border-left:5px solid #16a34a;padding:12px 14px;border-radius:10px;">
+                <h4 style="margin:0 0 6px 0;color:#14532d;">🥗 Daily Diet & Food Habits</h4>
+                <ul style="margin:0;color:#1e293b;padding-left:18px;">
+                    <li><b>Morning:</b> Warm water + soaked nuts/seeds + brisk walk.</li>
+                    <li><b>Breakfast:</b> Millet/idli/dosa/oats + sambar/dal/egg/sprouts.</li>
+                    <li><b>Lunch:</b> Controlled rice/chapati + dal/legumes + veg poriyal/kootu + curd.</li>
+                    <li><b>Evening:</b> Fruit / green tea / roasted chana.</li>
+                    <li><b>Dinner:</b> Light early dinner (millet/chapati + veggie/soup).</li>
                 </ul>
             </div>
             """,
             unsafe_allow_html=True,
         )
-    with c_diet2:
+    with dc2:
         st.markdown(
             """
-            <div style="background:#eff6ff;border-left:5px solid #2563eb;padding:14px;border-radius:10px;">
-                <h4 style="margin-top:0;color:#1e3a8a;">🔥 Healthy Cooking Rules</h4>
-                <ul style="margin-bottom:0;color:#1e293b;">
-                    <li><b>Low Oil & Steam/Sauté:</b> Use minimal cold-pressed oil; steam or lightly sauté vegetables so nutrients stay intact.</li>
-                    <li><b>Protein + Fiber Pairing:</b> Combine vegetables with dal, chana, paneer, tofu, or egg/fish to stay full without excess calories.</li>
-                    <li><b>Smart Salt & Sugar:</b> Keep packaged snacks & sugary drinks low; hydrate steadily across the day.</li>
-                    <li><b>Consistent Routine:</b> Even 20–30 mins of daily walking adds up to strong weekly stamina.</li>
+            <div style="background:#eff6ff;border-left:5px solid #2563eb;padding:12px 14px;border-radius:10px;">
+                <h4 style="margin:0 0 6px 0;color:#1e3a8a;">🔥 Healthy Cooking Rules</h4>
+                <ul style="margin:0;color:#1e293b;padding-left:18px;">
+                    <li>Use minimal oil; steam, pressure-cook, or lightly sauté instead of deep frying.</li>
+                    <li>Pair high-fiber vegetables with protein (dal, egg, fish, chicken, paneer).</li>
+                    <li>Drink water steadily across the day and keep sugar/packaged snacks low.</li>
                 </ul>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-    with st.expander("📝 Log Today's Health, Steps & Water to Google Sheet", expanded=False):
+    with st.expander("📝 Log Today's Health, Steps & Water", expanded=False):
         with st.form("health_log_form", clear_on_submit=True):
             hl1, hl2, hl3, hl4 = st.columns(4)
             h_date = hl1.date_input("Date", value=date.today())
-            h_water = hl2.number_input("Water Drunk (Liters)", min_value=0.0, max_value=10.0, value=water_liters, step=0.25)
-            h_steps = hl3.number_input("Walking Steps", min_value=0, max_value=50000, value=steps_target, step=500)
-            h_protein = hl4.number_input("Protein Eaten (g)", min_value=0.0, max_value=250.0, value=target_protein_g, step=5.0)
-            h_notes = st.text_input("Diet & Food Habits Notes", placeholder="e.g., Murungai keerai poriyal, no outside fried food")
-
+            h_water = hl2.number_input("Water (Liters)", min_value=0.0, max_value=10.0, value=water_liters, step=0.25)
+            h_steps = hl3.number_input("Steps", min_value=0, max_value=50000, value=steps_target, step=500)
+            h_protein = hl4.number_input("Protein (g)", min_value=0.0, max_value=250.0, value=target_protein_g, step=5.0)
+            h_notes = st.text_input("Food & Diet Notes", placeholder="e.g., Murungai keerai, low oil")
             if st.form_submit_button("💾 Save Health Log", type="primary"):
                 try:
-                    append_to_sheet_safe(
+                    append_to_sheet_fast(
                         "Health_Log",
                         ["Date", "Height_cm", "Weight_kg", "Water_Liters", "Walking_Steps", "Protein_g", "Food_Notes"],
-                        [
-                            h_date.strftime("%Y-%m-%d"),
-                            height_cm,
-                            weight_kg,
-                            h_water,
-                            int(h_steps),
-                            h_protein,
-                            h_notes.strip(),
-                        ],
+                        [h_date.strftime("%Y-%m-%d"), height_cm, weight_kg, h_water, int(h_steps), h_protein, h_notes.strip()],
                     )
                     st.cache_data.clear()
-                    st.success("✅ Saved health log to Health_Log sheet!")
+                    st.success("✅ Saved health log!")
                     st.rerun()
                 except Exception as h_err:
                     st.error(f"Could not save health log: {h_err}")
@@ -731,10 +754,28 @@ with tab_health:
         st.dataframe(health_df, use_container_width=True, hide_index=True)
 
 
-# --- TAB 4: DONATIONS & BLOOD DONATION ---
+# --- TAB 4: SAVINGS, INVESTMENTS & MAINTENANCE ---
+with tab_savings:
+    st.markdown("### 🏦 Savings, Investments & Maintenance Tracker")
+    sav_keywords = "fd|gold|seetu|ceettu|share|market|maint|repair|insur|saving"
+    sav_txns = pd.DataFrame()
+    if not txns_df.empty and "Category" in txns_df.columns:
+        sav_txns = txns_df[txns_df["Category"].astype(str).str.lower().str.contains(sav_keywords, na=False)]
+
+    if sav_txns.empty:
+        st.info("No Savings/Investment/Maintenance transactions found yet.")
+    else:
+        sav_sum = sav_txns.groupby("Category", as_index=False)["Amount"].sum().sort_values("Amount", ascending=False)
+        st.dataframe(sav_sum, use_container_width=True, hide_index=True)
+        disp_sav = sav_txns.copy()
+        if "Date" in disp_sav.columns:
+            disp_sav["Date"] = disp_sav["Date"].dt.strftime("%Y-%m-%d")
+        st.dataframe(disp_sav.drop(columns=["Year", "Month"], errors="ignore"), use_container_width=True, hide_index=True)
+
+
+# --- TAB 5: DONATIONS & BLOOD DONATION ---
 with tab_charity:
     st.markdown("### ❤️ Donations, Charity & Blood Donation Tracker")
-
     donation_txns = pd.DataFrame()
     if not txns_df.empty and "Category" in txns_df.columns:
         donation_txns = txns_df[txns_df["Category"].astype(str).str.lower().str.contains("donat|charit", na=False)]
@@ -743,8 +784,8 @@ with tab_charity:
     blood_count = len(blood_df) if not blood_df.empty else 0
 
     dc1, dc2 = st.columns(2)
-    dc1.metric("Total Recorded Donations (Transactions)", f"₹ {total_donated_amt:,.2f}")
-    dc2.metric("Logged Blood / Charity Records", f"{blood_count} Entries")
+    dc1.metric("Recorded Donations", f"₹ {total_donated_amt:,.2f}")
+    dc2.metric("Blood / Charity Log Entries", f"{blood_count}")
 
     with st.expander("➕ Log Blood Donation or Charity Entry", expanded=False):
         with st.form("blood_form", clear_on_submit=True):
@@ -752,53 +793,45 @@ with tab_charity:
             b_date = b1.date_input("Date", value=date.today())
             b_type = b2.selectbox("Record Type", ["Blood Donation", "Charity / Help"])
             b_val = b3.text_input("Units / Amount", placeholder="e.g., 1 Unit or ₹500")
-            b_place = st.text_input("Hospital / Camp / Cause", placeholder="e.g., Salem GH / Child welfare")
+            b_place = st.text_input("Hospital / Camp / Cause", placeholder="e.g., Camp / Child welfare")
             b_notes = st.text_input("Notes", placeholder="Optional notes")
-
             if st.form_submit_button("💾 Save Record", type="primary"):
                 try:
-                    append_to_sheet_safe(
+                    append_to_sheet_fast(
                         "Blood_Donations",
                         ["Date", "Type", "Units_Or_Amount", "Location_Or_Cause", "Notes"],
                         [b_date.strftime("%Y-%m-%d"), b_type, b_val.strip(), b_place.strip(), b_notes.strip()],
                     )
                     st.cache_data.clear()
-                    st.success("✅ Saved to Blood_Donations sheet!")
+                    st.success("✅ Saved record!")
                     st.rerun()
                 except Exception as b_err:
                     st.error(f"Could not save: {b_err}")
 
     if not donation_txns.empty:
-        st.markdown("#### 🧾 Donations from Transactions Sheet")
-        st.dataframe(donation_txns, use_container_width=True, hide_index=True)
-
+        st.dataframe(donation_txns.drop(columns=["Year", "Month"], errors="ignore"), use_container_width=True, hide_index=True)
     if not blood_df.empty:
-        st.markdown("#### 🩸 Blood & Charity Log Sheet")
         st.dataframe(blood_df, use_container_width=True, hide_index=True)
 
 
-# --- TAB 5: HOUSE CONSTRUCTION / PROJECTS & RENT ---
+# --- TAB 6: CONSTRUCTION / PROJECTS & RENT ---
 with tab_projects:
     st.markdown("### 🏗️ Construction / Project History & Rent Management")
-
     with st.expander("➕ Add Construction Milestone or Rent Entry", expanded=False):
         with st.form("proj_rent_form", clear_on_submit=True):
             p1, p2, p3 = st.columns(3)
             p_date = p1.date_input("Date", value=date.today())
             p_mod = p2.selectbox("Module", ["Construction", "Rent"])
             p_prop = p3.text_input("Project / Property Name", placeholder="e.g., New House / Trichy Shop / Trichy House")
-
             p4, p5, p6 = st.columns(3)
             p_stage = p4.text_input("Stage / Tenant Name", placeholder="e.g., Foundation / Slab / Tenant Name")
             p_amt = p5.number_input("Amount (₹)", min_value=0.0, step=500.0, format="%.2f")
             p_status = p6.selectbox("Status", ["Completed", "Collected", "In Progress", "Pending"])
-
-            p_notes = st.text_input("Full History / Details", placeholder="Materials, labour, receipt no, month rent details")
-
+            p_notes = st.text_input("Full History / Details", placeholder="Materials, labour, receipt no, rent details")
             if st.form_submit_button("💾 Save to Projects_Rent", type="primary"):
                 try:
                     rec_id = f"PR-{int(datetime.now().timestamp())}"
-                    append_to_sheet_safe(
+                    append_to_sheet_fast(
                         "Projects_Rent",
                         ["Record_ID", "Date", "Module_Type", "Project_Or_Property", "Stage_Or_Tenant", "Amount", "Status", "Notes"],
                         [
@@ -818,24 +851,15 @@ with tab_projects:
                 except Exception as p_err:
                     st.error(f"Could not save: {p_err}")
 
-    rent_txns = pd.DataFrame()
-    if not txns_df.empty and "Category" in txns_df.columns:
-        rent_txns = txns_df[txns_df["Category"].astype(str).str.lower().str.contains("rent", na=False)]
-
-    if not rent_txns.empty:
-        st.markdown("#### 🏠 Rent Entries from Transactions Sheet")
-        st.dataframe(rent_txns, use_container_width=True, hide_index=True)
-
     if not proj_df.empty:
-        st.markdown("#### 🧱 Construction & Rent History (Projects_Rent Sheet)")
         st.dataframe(proj_df, use_container_width=True, hide_index=True)
     else:
-        st.info("Add entries above to track complete house construction stages and rent history.")
+        st.info("Add entries above to track construction stages and rent history.")
 
 
-# --- TAB 6: ALL SHEETS EXPLORER ---
+# --- TAB 7: ALL SHEETS EXPLORER ---
 with tab_sheets:
-    st.markdown("### 📊 Complete Google Sheet Data Explorer")
+    st.markdown("### 📊 All Sheets Explorer")
     sheet_choice = st.selectbox(
         "Select Worksheet",
         [
@@ -863,7 +887,7 @@ with tab_sheets:
     }
     chosen_df = sheet_map.get(sheet_choice, pd.DataFrame())
     if chosen_df.empty:
-        st.info(f"{sheet_choice} is currently empty or not yet created in the sheet.")
+        st.info(f"{sheet_choice} is currently empty or not yet created.")
     else:
-        clean_disp = chosen_df.drop(columns=["Date_dt", "Due_Date_dt"], errors="ignore")
+        clean_disp = chosen_df.drop(columns=["Date_dt", "Due_Date_dt", "Year", "Month"], errors="ignore")
         st.dataframe(clean_disp, use_container_width=True, hide_index=True)
